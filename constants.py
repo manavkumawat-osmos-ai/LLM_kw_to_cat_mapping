@@ -25,7 +25,7 @@ OUTPUT_PATH     = "1-mg/mapping_results.csv"     # output CSV (long format)
 # ---------------------------------------------------------------------------
 # Client (per-run) — substituted into SYSTEM_PROMPT_INSTRUCTIONS by build_system_prompt()
 # ---------------------------------------------------------------------------
-CLIENT_NAME = "1-mg"          # e.g. "ACME Pharmacy"
+CLIENT_NAME = "TCF"          # e.g. "ACME Pharmacy"
 CLIENT_DESCRIPTION = "Tata 1mg is a leading Indian digital healthcare and pharmacy platform focused on medicines, healthcare products, diagnostics, and wellness services. Its catalog primarily includes prescription medicines, over-the-counter (OTC) medicines, vitamins and supplements, health drinks, protein powders, nutritional products, medical devices, healthcare equipment, personal care products, skincare products, sexual wellness products, baby care products, diabetic care products, first-aid supplies, and wellness products"
 # ---------------------------------------------------------------------------
 # Run / batch config
