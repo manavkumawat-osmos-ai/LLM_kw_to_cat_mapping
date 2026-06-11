@@ -9,7 +9,7 @@ in the system prompt and the model picks the 0-3 best categories for each keywor
 Inputs (two CSVs):
     search_query.csv : a `keyword` column (the keywords to map).
     categories.csv   : the category catalog, hierarchical columns
-                       category_l1, category_l2, ... (deeper levels may be empty).
+                       category_l1, category_l2,category_l3 ... (deeper levels may be empty).
 
 The model sees the keyword and the enumerated catalog (each category prefixed with a
 stable integer category_id) and returns, per keyword, 0-3 category_ids ranked best
