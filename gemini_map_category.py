@@ -6,10 +6,10 @@ Unlike gemini_classify.py (which VALIDATES a pre-existing (keyword, category) pa
 this script SELECTS categories: the full category catalog for a client is embedded
 in the system prompt and the model picks the 0-3 best categories for each keyword.
 
-Inputs (two CSVs):
-    search_query.csv : a `keyword` column (the keywords to map).
-    categories.csv   : the category catalog, hierarchical columns
-                       category_l1, category_l2, ... (deeper levels may be empty).
+Inputs (two TSVs, tab-separated):
+    search_query.tsv : a `keyword` column (the keywords to map).
+    categories.tsv   : the category catalog, hierarchical columns
+                       category_l1, category_l2, category_l3 ... (deeper levels may be empty).
 
 The model sees the keyword and the enumerated catalog (each category prefixed with a
 stable integer category_id) and returns, per keyword, 0-3 category_ids ranked best
@@ -27,7 +27,7 @@ Resume support: if OUT.csv already exists, keywords already present are skipped 
 the input and new results are appended.
 
 Usage:
-    python gemini_map_category.py search_query.csv categories.csv out/mapping_results.csv
+    python gemini_map_category.py search_query.tsv categories.tsv out/mapping_results.csv
 """
 
 from __future__ import annotations
@@ -50,7 +50,7 @@ logger = logging.getLogger(__name__)
 
 
 from constants import (
-    GEMINI_API_KEY, KEYWORDS_PATH, CATEGORIES_PATH, OUTPUT_PATH,
+    GEMINI_API_KEY, KEYWORDS_PATH, CATEGORIES_PATH, OUTPUT_PATH, CACHE_PATH,
     CLIENT_NAME, CLIENT_DESCRIPTION, SYSTEM_PROMPT_INSTRUCTIONS, NO_MATCH_RETRY_NUDGE,
     MODEL, ROWS_PER_BATCH, MAX_REQUESTS_PER_JOB, RETRY_FAILED, RETRY_NO_MATCH, MAX_MATCHES,
     TEMPERATURE, THINKING_BUDGET, PRICING, BATCH_DISCOUNT, CACHE_DISCOUNT,
@@ -480,11 +480,10 @@ def parse_results(client, job, df: pd.DataFrame, batches_info, id_to_path: dict)
 
 
 def read_keywords(path: str) -> pd.DataFrame:
-    """Read search_query.csv (or .tsv); require a `keyword` column; dedup & drop blanks.
-    Accepts `keywords` (plural) as an alias when `keyword` is absent (some exports use it)."""
-    ext = os.path.splitext(path)[1].lower()
-    sep = "\t" if ext == ".tsv" else ","
-    df = pd.read_csv(path, sep=sep, dtype=str, keep_default_na=False)
+    """Read the search_query TSV; require a `keyword` column; dedup & drop blanks.
+    Accepts `keywords` (plural) as an alias when `keyword` is absent (some exports use it).
+    Input is tab-separated only."""
+    df = pd.read_csv(path, sep="\t", dtype=str, keep_default_na=False)
     if "keyword" not in df.columns and "keywords" in df.columns:
         df = df.rename(columns={"keywords": "keyword"})
         logger.info("[load] using 'keywords' column as 'keyword'")
@@ -500,11 +499,10 @@ def read_keywords(path: str) -> pd.DataFrame:
 
 
 def read_categories(path: str):
-    """Read categories.csv; assign a stable category_id (file order) and build the
-    'L1 > L2 > ...' path. Returns (catalog_df[category_id, category], id_to_path)."""
-    ext = os.path.splitext(path)[1].lower()
-    sep = "\t" if ext == ".tsv" else ","
-    df = pd.read_csv(path, sep=sep, dtype=str, keep_default_na=False)
+    """Read the categories TSV; assign a stable category_id (file order) and build the
+    'L1 > L2 > ...' path. Returns (catalog_df[category_id, category], id_to_path).
+    Input is tab-separated only."""
+    df = pd.read_csv(path, sep="\t", dtype=str, keep_default_na=False)
     level_cols = [c for c in CATEGORY_LEVEL_COLUMNS if c in df.columns]
     if not level_cols:
         raise ValueError(
@@ -557,6 +555,56 @@ def nomatch_keys(out_df: pd.DataFrame) -> set:
     r = pd.to_numeric(out_df["rank"], errors="coerce")
     best = out_df.assign(_r=r).groupby("keyword")["_r"].max()
     return set(best[best == 0].index.astype(str))
+
+
+def mapped_keys(df: pd.DataFrame) -> set:
+    """Keywords whose best row is a real result (rank >= 0): a match (rank>=1) or an explicit
+    no-match (rank==0). Excludes failures (rank<0). These are the keywords worth caching /
+    reusing across runs."""
+    if df is None or len(df) == 0:
+        return set()
+    r = pd.to_numeric(df["rank"], errors="coerce")
+    best = df.assign(_r=r).groupby("keyword")["_r"].max()
+    return set(best[best >= 0].index.astype(str))
+
+
+def read_cache(path: str) -> pd.DataFrame | None:
+    """Read the persistent keyword->category cache (TSV; same long-format schema as the
+    output). Returns None if the file is absent or empty."""
+    if not path or not os.path.exists(path) or os.path.getsize(path) == 0:
+        return None
+    df = pd.read_csv(path, sep="\t", dtype=str, keep_default_na=False)
+    if "keyword" not in df.columns or "rank" not in df.columns:
+        logger.warning(f"[cache] {path} missing 'keyword'/'rank' columns; ignoring cache")
+        return None
+    logger.info(f"[cache] loaded {len(df):,} cached row(s) from {path}")
+    return df.reindex(columns=OUTPUT_COLUMNS)
+
+
+def update_cache(cache_path: str, out_df: pd.DataFrame, prev_cache: pd.DataFrame | None):
+    """Rebuild the cache as prev_cache UNION this run's mapped rows (rank>=0), deduped per
+    keyword with the current run winning, and write it to cache_path (TSV)."""
+    if not cache_path:
+        return
+    new_rows = out_df.reindex(columns=OUTPUT_COLUMNS).copy()
+    new_rows = new_rows[new_rows["keyword"].astype(str).isin(mapped_keys(new_rows))]
+
+    if prev_cache is not None and len(prev_cache):
+        prev = prev_cache.reindex(columns=OUTPUT_COLUMNS)
+        prev = prev[~prev["keyword"].astype(str).isin(set(new_rows["keyword"].astype(str)))]
+        merged = pd.concat([prev, new_rows], ignore_index=True)
+    else:
+        merged = new_rows
+
+    for col in ("rank", "category_id", "relevancy_score"):
+        merged[col] = pd.to_numeric(merged[col], errors="coerce").astype("Int64")
+
+    cache_dir = os.path.dirname(cache_path)
+    if cache_dir and not os.path.isdir(cache_dir):
+        os.makedirs(cache_dir, exist_ok=True)
+    merged.to_csv(cache_path, sep="\t", index=False)
+    n_kw = merged["keyword"].astype(str).nunique()
+    logger.info(f"[cache] wrote {len(merged):,} row(s) / {n_kw:,} keyword(s) -> {cache_path}")
 
 
 def run_batches(client, work_df, model, rows_per_batch, max_requests_per_job,
@@ -663,7 +711,8 @@ def process(keywords_path: str, categories_path: str, output_path: str,
             rows_to_process: int | None = None,
             shard: str | None = None,
             retry_failed: int = RETRY_FAILED,
-            retry_no_match: int = RETRY_NO_MATCH):
+            retry_no_match: int = RETRY_NO_MATCH,
+            cache_path: str | None = CACHE_PATH):
     api_key = GEMINI_API_KEY
     if not api_key:
         raise SystemExit("Set GEMINI_API_KEY at the top of this file")
@@ -720,8 +769,30 @@ def process(keywords_path: str, categories_path: str, output_path: str,
         else:
             logger.warning("[resume] existing file missing 'keyword'/'rank' column; not skipping anything")
 
+    # Persistent cross-run cache (separate from output_path): drop keywords already mapped in
+    # the cache so they are NOT re-sent to the LLM, reusing their cached rows in the output.
+    prev_cache = read_cache(cache_path) if cache_path else None
+    cache_hit_rows = None
+    if prev_cache is not None and len(df):
+        hits = mapped_keys(prev_cache) & set(df["keyword"].astype(str))
+        if hits:
+            cache_hit_rows = prev_cache[prev_cache["keyword"].astype(str).isin(hits)].reset_index(drop=True)
+            df = df[~df["keyword"].astype(str).isin(hits)].reset_index(drop=True)
+            logger.info(f"[cache] reused {len(hits):,} keyword(s) from cache; {len(df):,} left to process")
+
     if len(df) == 0:
         logger.info("[load] nothing left to process - exiting")
+        seed = [f.reindex(columns=OUTPUT_COLUMNS) for f in (existing_df, cache_hit_rows)
+                if f is not None and len(f)]
+        if seed:
+            seeded = pd.concat(seed, ignore_index=True)
+            for col in ("rank", "category_id", "relevancy_score"):
+                seeded[col] = pd.to_numeric(seeded[col], errors="coerce").astype("Int64")
+            seeded.to_csv(output_path, index=False)
+            logger.info(f"[flush:cache-only] wrote {len(seeded):,} rows -> {output_path}")
+            write_final_output(seeded, output_path)
+            update_cache(cache_path, seeded, prev_cache)
+            return seeded, seeded
         return existing_df, existing_df
 
     if rows_to_process is not None:
@@ -750,10 +821,10 @@ def process(keywords_path: str, categories_path: str, output_path: str,
     logger.info(f"[config] per-job cost log: {job_cost_path}")
 
     # Start output from whatever is already on disk (stale failure rows already dropped above)
-    if existing_df is not None and len(existing_df):
-        out_df = existing_df.reindex(columns=OUTPUT_COLUMNS).copy()
-    else:
-        out_df = pd.DataFrame(columns=OUTPUT_COLUMNS)
+    # plus any rows reused from the persistent cache.
+    seed = [f.reindex(columns=OUTPUT_COLUMNS) for f in (existing_df, cache_hit_rows)
+            if f is not None and len(f)]
+    out_df = pd.concat(seed, ignore_index=True) if seed else pd.DataFrame(columns=OUTPUT_COLUMNS)
 
     file2 = None
 
@@ -774,6 +845,10 @@ def process(keywords_path: str, categories_path: str, output_path: str,
         nonlocal tot_in, tot_out, tot_cached, tot_thoughts
         a, b, c, d = tokens
         tot_in += a; tot_out += b; tot_cached += c; tot_thoughts += d
+
+    # Persist reused cache rows to disk before any LLM call so they survive a crash.
+    if cache_hit_rows is not None and len(cache_hit_rows):
+        file2 = flush("cache")
 
     # Main pass
     tokens, cumulative_cost = run_batches(
@@ -840,15 +915,18 @@ def process(keywords_path: str, categories_path: str, output_path: str,
 
     # Transform the mapping result into the classify-input schema (final_output.csv/.tsv).
     write_final_output(file2, output_path)
+
+    # Fold this run's newly-mapped keywords into the persistent cache for future runs.
+    update_cache(cache_path, file2, prev_cache)
     return out_df, file2
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("keywords", nargs="?", default=KEYWORDS_PATH,
-                   help=f"search_query.csv with a 'keyword' column (default: {KEYWORDS_PATH})")
+                   help=f"search_query TSV with a 'keyword' column (default: {KEYWORDS_PATH})")
     p.add_argument("categories", nargs="?", default=CATEGORIES_PATH,
-                   help=f"categories.csv with hierarchical category_l* columns (default: {CATEGORIES_PATH})")
+                   help=f"categories TSV with hierarchical category_l* columns (default: {CATEGORIES_PATH})")
     p.add_argument("output", nargs="?", default=OUTPUT_PATH,
                    help=f"output CSV path, long format (default: {OUTPUT_PATH})")
     p.add_argument("--model", default=MODEL)
@@ -861,6 +939,10 @@ def main():
                    help="Number of in-run retry passes over no-match (rank=0) keywords")
     p.add_argument("--shard", type=str, default=None,
                    help="Process only one shard of the deduped keywords, e.g. '1/4'")
+    p.add_argument("--cache_file", type=str, default=CACHE_PATH,
+                   help=f"Persistent keyword->category cache, separate from output (default: {CACHE_PATH})")
+    p.add_argument("--no_cache", action="store_true",
+                   help="Disable the persistent cache (no reuse, no writing)")
     args = p.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
@@ -870,7 +952,8 @@ def main():
             rows_to_process=args.rows_to_process,
             shard=args.shard,
             retry_failed=args.retry_failed,
-            retry_no_match=args.retry_no_match)
+            retry_no_match=args.retry_no_match,
+            cache_path=None if args.no_cache else args.cache_file)
 
 
 if __name__ == "__main__":
