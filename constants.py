@@ -17,9 +17,15 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 # Input / output paths
 # ---------------------------------------------------------------------------
 # The script can run with no CLI args using these; positional CLI args override them.
-KEYWORDS_PATH   = "1-mg/search_query.csv"        # search_query.csv with a 'keyword' column
-CATEGORIES_PATH = "1-mg/category.csv"            # category.csv with hierarchical category_l* columns
+KEYWORDS_PATH   = "1-mg/search_query.tsv"        # search_query TSV with a 'keyword' column
+CATEGORIES_PATH = "1-mg/category.tsv"            # category TSV with hierarchical category_l* columns
 OUTPUT_PATH     = "1-mg/mapping_results.csv"     # output CSV (long format)
+
+# Persistent keyword->category cache, kept SEPARATE from OUTPUT_PATH so results carry across
+# runs regardless of the output path. On each run, keywords already in the cache are reused
+# (not re-sent to the LLM) and newly mapped keywords are appended back into it. Keep one cache
+# file per client/catalog (cached category paths are catalog-specific). Use --no_cache to skip.
+CACHE_PATH      = "cache/keyword_category_cache.tsv"
 
 
 # ---------------------------------------------------------------------------

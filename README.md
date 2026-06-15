@@ -5,9 +5,9 @@ API, then transform the result into a final output file. Built for broad
 general-merchandise / retail catalogs (Takealot, Tata CLiQ, Mr D, Tata 1mg, …).
 
 ```
-search_query.csv ─┐
+search_query.tsv ─┐
                   ├─►  gemini_map_category.py  ─►  mapping_results.csv
-category.csv ─────┘            │                  mapping_results_job_costs.csv
+category.tsv ─────┘            │                  mapping_results_job_costs.csv
                                │ (auto transform)
                                ▼
                        final_output.csv  +  final_output.tsv
@@ -69,10 +69,10 @@ export GEMINI_API_KEY="your-key"        # or set it inline in constants.py (env 
 python gemini_map_category.py
 
 # Or pass files explicitly (keywords, categories, output):
-python gemini_map_category.py 1-mg/search_query.csv 1-mg/category.csv 1-mg/mapping_results.csv
+python gemini_map_category.py 1-mg/search_query.tsv 1-mg/category.tsv 1-mg/mapping_results.csv
 
 # Sample run on the first 1000 keywords:
-python gemini_map_category.py 1-mg/search_query.csv 1-mg/category.csv 1-mg/mapping_results.csv --rows_to_process 1000
+python gemini_map_category.py 1-mg/search_query.tsv 1-mg/category.tsv 1-mg/mapping_results.csv --rows_to_process 1000
 ```
 
 Each run writes `mapping_results.csv`, `mapping_results_job_costs.csv`, and (automatically)
@@ -82,8 +82,11 @@ Each run writes `mapping_results.csv`, `mapping_results_job_costs.csv`, and (aut
 
 ## 1. Input files — format & required columns
 
-### `search_query.csv` — the keywords to map
-- CSV (or `.tsv`).
+> **Both input files are TSV (tab-separated) only.** The loaders read them with a tab
+> delimiter regardless of file extension; comma-separated inputs will not parse correctly.
+
+### `search_query.tsv` — the keywords to map
+- TSV (tab-separated).
 - **Required column: `keyword`.** The loader also accepts **`keywords`** (plural) as an alias if `keyword` is absent.
 - Any other columns (`trimmed_keyword`, `word_cnt`, `request`, `response`, `RR`, …) are ignored.
 - On load, keywords are whitespace-stripped, blanks dropped, and **de-duplicated**.
@@ -93,7 +96,8 @@ Each run writes `mapping_results.csv`, `mapping_results_job_costs.csv`, and (aut
 | chicken | … |
 | vitamin d | … |
 
-### `category.csv` — the client's category catalog
+### `category.tsv` — the client's category catalog
+- TSV (tab-separated).
 - Hierarchical columns **`category_l1 … category_l8`** 
 
 
@@ -117,9 +121,10 @@ All per-client / per-run settings live here. CLI args override the path settings
 ### Input / output paths (defaults when no CLI args are given)
 | Constant | Meaning |
 |---|---|
-| `KEYWORDS_PATH` | Default `search_query.csv`. |
-| `CATEGORIES_PATH` | Default `category.csv`. |
+| `KEYWORDS_PATH` | Default `search_query.tsv` (TSV input). |
+| `CATEGORIES_PATH` | Default `category.tsv` (TSV input). |
 | `OUTPUT_PATH` | Default mapping output CSV (long format). |
+| `CACHE_PATH` | Default `cache/keyword_category_cache.tsv` — persistent cross-run keyword cache (TSV), separate from the output. Override with `--cache_file`; `--no_cache` disables it. |
 
 ### Client (substituted into the system prompt)
 | Constant | Meaning |
@@ -160,7 +165,7 @@ All per-client / per-run settings live here. CLI args override the path settings
 ### Columns & prompt
 | Constant | Meaning |
 |---|---|
-| `CATEGORY_LEVEL_COLUMNS` | `category_l1 … l8` — the hierarchy columns read from `category.csv`. |
+| `CATEGORY_LEVEL_COLUMNS` | `category_l1 … l8` — the hierarchy columns read from `category.tsv`. |
 | `OUTPUT_COLUMNS` | Columns of `mapping_results.csv` (long format). |
 | `SYSTEM_PROMPT_INSTRUCTIONS` | The full mapping rubric (how to choose categories, scoring, audience/accessory rules). Edit with care — it's the heart of match quality. |
 
@@ -210,6 +215,8 @@ positional: keywords  categories  output     (default to the *_PATH constants)
 --retry_failed N      override RETRY_FAILED
 --retry_no_match N    override RETRY_NO_MATCH
 --shard i/n           process only shard i of n (parallel/distributed runs)
+--cache_file PATH     persistent keyword->category cache, separate from output (default: CACHE_PATH)
+--no_cache            disable the persistent cache (no reuse, no writing)
 ```
 
 ---
@@ -284,6 +291,24 @@ stale rows — so no completed work is redone or duplicated.
 > re-attached — resume submits a fresh job for those keywords (you may pay twice for the in-flight
 > job). (2) `final_output.csv`/`.tsv` is written only at the end; a crashed run leaves the partial
 > `mapping_results.csv` — finish the resume (or run `write_final_output` on it) to regenerate them.
+
+### Persistent keyword cache (cross-run reuse)
+Smart resume only reuses results within the **same** output file. The persistent cache
+(`--cache_file`, default `CACHE_PATH` in `constants.py`) is a **separate TSV file** that carries
+mapped keywords across runs **regardless of the output path**:
+- **On load** — any input keyword already in the cache (with rank ≥ 0: a match or an explicit
+  no-match) is reused from the cache and **not re-sent to the LLM**; its rows are written into
+  this run's output. Only the remaining keywords go to Gemini.
+- **On finish** — every keyword mapped this run is folded back into the cache
+  (`cache = old ∪ this run's rank ≥ 0 rows`, current run wins on conflicts). The cache only
+  grows; failures (rank < 0) are never cached, so they retry next time.
+- `--no_cache` disables both reuse and writing.
+
+> Caveats: (1) The cache is keyed by **keyword text only** and is intended for **one
+> client/catalog** — keep a separate cache file per client. The cached `category` *path text* is
+> reused as-is (and `final_output` is built from that path, so it stays correct), but the
+> integer `category_id` is assigned per-catalog by file order and can be stale if reused against
+> a different catalog. (2) The cache never expires/evicts in this version.
 
 ### Sharding
 `--shard i/n` splits the deduped keyword set into `n` contiguous shards and processes only shard
